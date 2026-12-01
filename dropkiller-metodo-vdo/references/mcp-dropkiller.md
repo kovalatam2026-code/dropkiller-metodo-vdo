@@ -8,6 +8,8 @@ El servidor **ignora en silencio los parámetros que no reconoce**. Una llamada 
 
 Límite de llamadas a la vez: `search_ads` admite **máximo 2 simultáneas**; el servidor rechaza la tercera. Con las demás herramientas, máximo 3 en paralelo. Además falla a ratos con "internal error", sobre todo con muchas llamadas simultáneas (4 de 9 fallaron al lanzarlas juntas); reintenta una vez la que falle.
 
+`maxTotalSold` **tampoco se aplico** el 1 de diciembre de 2026 (devolvio listados de 14.000 a 19.600 ventas con `maxTotalSold: 2000`). Agrega `maxSold: 2000` (ventas de 30 dias) para que la pagina traiga menos ruido y descarta tu mismo las filas con `totalSoldUnits` fuera del rango antes del triage.
+
 `maxProviders` **no funciona** (devolvió productos con 9 y 10 proveedores). El filtro de proveedores se hace leyendo `competition.providersCount` en cada fila.
 
 ## Productos

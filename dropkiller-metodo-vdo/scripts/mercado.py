@@ -17,7 +17,7 @@ Un ARCHIVO puede ser "-" para leer el JSON por la entrada estandar.
 `triage` imprime los candidatos en el orden recibido con precio, stock, fecha y banderas
 de descarte (ajuste sospechoso, ventas en pocos dias, foto repetida, precio $1, temporada).
 `tabla` imprime una fila corta por producto.
-`suma` une los archivos, quita espejos entre plataformas (misma physicalKey), se queda
+`suma` une los archivos, quita espejos entre plataformas (mismo externalId y proveedor), se queda
 con los listados cuyo nombre coincide con --patron (o que comparten foto con la
 semilla) y suma las ventas totales del mercado.
 """
@@ -72,15 +72,27 @@ def proveedor(fila):
     return (fila.get("provider") or {}).get("name") or fila.get("providerName") or "?"
 
 
+def clave_listado(fila):
+    """Clave del listado fisico. Las filas compactas de semantic_search_products no traen
+    physicalKey y repiten el mismo listado una vez por plataforma (Dropi, Winpy...) con un
+    `id` distinto; sin esta clave el mismo listado se sumaba varias veces. Se usa la misma
+    clave para filas completas y compactas, para que al unir archivos de los dos tipos el
+    listado tambien cuente una sola vez."""
+    ext = fila.get("externalId")
+    if ext:
+        return f"{fila.get('countryCode') or '?'}:{ext}:{norm(proveedor(fila))}"
+    return fila.get("physicalKey") or fila.get("id")
+
+
 def cargar(rutas):
-    """Une archivos y deja un listado por physicalKey (el de mas ventas totales)."""
+    """Une archivos y deja un listado por listado fisico (el de mas ventas totales)."""
     unicos, avisos, paginas = {}, [], []
     for ruta in rutas:
         filas, pag = filas_de(ruta)
         totales = [f.get("totalSoldUnits", 0) for f in filas]
         paginas.append((ruta, pag, totales))
         for f in filas:
-            clave = f.get("physicalKey") or f.get("id")
+            clave = clave_listado(f)
             previa = unicos.get(clave)
             if previa is None or f.get("totalSoldUnits", 0) > previa.get("totalSoldUnits", 0):
                 plataformas = set(f.get("platforms") or [])
