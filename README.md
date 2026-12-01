@@ -10,6 +10,8 @@ Le dices a Claude, por ejemplo, *"Vendo en Colombia con Dropi, búscame 2 produc
 | **D** · Demanda | Cuántos proveedores lo tienen | Ideal 1, máximo ~6 |
 | **O** · Oferta | Cuántos anunciantes lo pautan, separados por embudo (tienda / WhatsApp), contados en la Ad Library de Meta del país | Más de 8 en un embudo = demasiada competencia |
 
+Cada producto sale con un veredicto: **DESPEJADO** (vía libre para testear en Meta), **CON RESERVA** o **DESCARTADO**, con el motivo y el número. Además de contar anunciantes, mide el **enjambre**: cuántos competidores entraron en los últimos 7 días, para descartar productos que se ven libres hoy pero se están llenando.
+
 Entrega una lista con los productos que pasan, por dónde entrar, creativos de otros países para testear, enlaces a cada producto y los descartados con el número que los descartó. Si pides 2 y solo pasa 1, te da 1.
 
 También cubre las otras rutas del método: Store Radar de otros países, tiendas de marca, Ads Killer, TikTok Shop, "TikTok made me buy it", arbitraje entre países, España con Dropi Pro y productos de temporada.
@@ -54,7 +56,7 @@ Dile a Claude tu **país** y tu **plataforma**, y qué quieres:
 - **Es una preselección, no una garantía.** Antes de pautar: abre cada producto, confirma stock con el proveedor, costea y revisa la competencia el día en que vas a pautar.
 - **Países:** tiene los rangos del método para Colombia, Ecuador, Guatemala, España, México y Perú. Para otros países usa los de Colombia y lo avisa.
 - **No calcula rentabilidad.** Da las referencias del método (precio de venta ~3 veces el costo, CPA máximo 20 %, escalar por debajo del 10 %); el costeo final es tuyo.
-- **Solo lee.** No guarda nada en Dropkiller, no toca tu cuenta de Facebook y no pauta.
+- **Casi solo lee.** No toca tu cuenta de Facebook y no pauta. Solo si se lo pides (o en la tarea diaria) guarda en tus Guardados de Dropkiller los productos que entrega como DESPEJADOS, con una nota `VDO`, para no repetirlos al día siguiente.
 - **El MCP de Dropkiller cambia seguido.** Si algo deja de funcionar, revisa si hay una versión nueva de la skill aquí.
 
 ## Contenido
@@ -69,7 +71,7 @@ dropkiller-metodo-vdo/
 │   ├── mcp-dropkiller.md            # Parámetros del MCP verificados y trampas conocidas
 │   └── creativos-y-escalado.md      # Creativos, ángulos, testeo, escalado y costeo de referencia
 └── scripts/
-    ├── mercado.py                   # Triage de candidatos y suma de mercado
+    ├── mercado.py                   # Triage, suma de mercado, oferta por embudo y veredicto DESPEJADO
     └── adlibrary_extraer.js         # Cuenta anunciantes en la Biblioteca de anuncios de Meta
 ```
 

@@ -1,6 +1,6 @@
 ---
 name: dropkiller-metodo-vdo
-description: Encuentra y valida productos ganadores de dropshipping con el método VDO de Juan Vargas (Validación, Demanda, Oferta) usando el MCP de Dropkiller. Busca candidatos con sus filtros exactos, suma las ventas reales del mercado entre todos los proveedores, cuenta anunciantes por embudo y entrega un veredicto con la etapa del producto (validación, escalado, saturado, quemado). Úsala siempre que pidan productos ganadores, "qué vendo", "busca en Dropkiller", validar un producto, saber si está saturado o quemado, cuántos proveedores o cuántas ventas totales tiene, espiar tiendas con el Store Radar, traer productos de otro país, productos de TikTok Shop, productos de temporada (Black Friday, Navidad, Halloween), productos para España con Dropi Pro, o creativos para testear o escalar un producto, aunque no nombren el método.
+description: Encuentra y valida productos ganadores de dropshipping con el método VDO de Juan Vargas (Validación, Demanda, Oferta) usando el MCP de Dropkiller. Busca candidatos con sus filtros exactos, suma las ventas reales del mercado entre todos los proveedores, cuenta anunciantes por embudo mide si la competencia está entrando en enjambre y entrega un veredicto DESPEJADO, CON RESERVA o DESCARTADO con la etapa del producto (validación, escalado, saturado, quemado). Úsala siempre que pidan productos ganadores, "qué vendo", "busca en Dropkiller", validar un producto, saber si está saturado o quemado, cuántos proveedores o cuántas ventas totales tiene, espiar tiendas con el Store Radar, traer productos de otro país, productos de TikTok Shop, productos de temporada (Black Friday, Navidad, Halloween), productos para España con Dropi Pro, o creativos para testear o escalar un producto, aunque no nombren el método.
 ---
 
 # Método VDO con Dropkiller
@@ -32,6 +32,12 @@ El MCP limita las llamadas a la vez: `search_ads` admite **máximo 2 simultánea
 
 Si las herramientas de Dropkiller no están disponibles, dilo: el MCP exige el plan Advance y se conecta en `https://app.dropkiller.com/api/mcp`.
 
+### Memoria entre corridas
+
+Antes de buscar, llama `list_saved_items` con `type: "PRODUCT"` (no gasta cupo). Los productos guardados con una nota que empieza por `VDO` ya se entregaron en una corrida anterior: no los presentes como nuevos; si vuelven a salir y siguen pasando, menciónalos en una línea como "siguen vigentes" con sus ventas de hoy.
+
+Al terminar, **solo si la persona lo pidió** (o la tarea programada lo dice), guarda cada producto entregado como DESPEJADO con `save_item` (`itemType: "PRODUCT"`, `itemId` = su UUID, `title` = nombre, `note` = `VDO DESPEJADO AAAA-MM-DD · V [ventas] · D [proveedores] · O [tienda]/[WhatsApp]`). Así la persona los encuentra en sus Guardados de Dropkiller y la próxima corrida no los repite. No guardes descartados: llenarían sus Guardados.
+
 ## Ruta principal: catálogo → V → D → O
 
 ### 1. V — Traer candidatos en validación
@@ -39,19 +45,19 @@ Si las herramientas de Dropkiller no están disponibles, dilo: el MCP exige el p
 `search_products` con los filtros de Juan:
 
 - `countryCode`, `platformType`
-- `minTotalSold: 100`, `maxTotalSold: 2000`
+- `minTotalSold: 100`, `maxTotalSold: 2000`, y además `maxSold: 2000`: el servidor ha ignorado `maxTotalSold` (el 1-12-2026 devolvió listados de 19.600 ventas); `maxSold` reduce el ruido y `triage` quita solo los que quedan fuera del rango del país
 - `maxRestocks: 5` (su curso más reciente; en el video del método usó 3, que es más estricto)
 - `createdAfter`: hoy menos 3 meses
 - `minStock: 100` (80 en versiones anteriores): que se pueda pautar mañana mismo, porque "en este modelo gana la rapidez"
 - `status: "ACTIVE"`
 
-Las ventas de 7 y 30 días se dejan libres, como hace él. Para leerlas: ventas diarias = ventas de 7 días ÷ 7. Con menos de ~10 a 15 diarias el producto todavía no está escalado. Ordena por `soldUnitsLast7Days` descendente y pide `limit: 40`: con ese tamaño la respuesta se guarda en un archivo en vez de llenar el contexto. Léela con:
+Las ventas de 7 y 30 días se dejan libres, como hace él. Para leerlas: ventas diarias = ventas de 7 días ÷ 7. Con menos de ~10 a 15 diarias el producto todavía no está escalado. Ordena por `soldUnitsLast7Days` descendente y pide `limit: 80`: con ese tamaño la respuesta se guarda en un archivo en vez de llenar el contexto. Léela con:
 
 ```bash
 python3 scripts/mercado.py triage --pais CO ARCHIVO
 ```
 
-Muestra cada candidato con ventas, días con venta, restocks, precio, stock, fecha y banderas de descarte. Si una respuesta llega en línea (pasa cuando trae pocas filas), léela directamente.
+Muestra cada candidato con ventas, días con venta, restocks, precio, stock, fecha y banderas de descarte, y quita los listados con ventas totales fuera del rango de validación del país (dice cuántos quitó; `--todo` los muestra). Si una respuesta llega en línea (pasa cuando trae pocas filas), léela directamente.
 
 Descarta de entrada, sin gastar más llamadas:
 
@@ -117,7 +123,15 @@ Este paso no se salta ni se resuelve solo con Dropkiller. Su biblioteca de anunc
 
 Lo ideal es la primera para contar rápido y la segunda para separar embudos. Si no hay ninguna de las dos, la O queda **"sin verificar"**: entrega los enlaces de búsqueda armados y presenta el producto como candidato, no como listo para testear.
 
-**3c. Contar.**
+**3c. Contar con el script.** Pide cada término con `mode: "full"` y `limit: 100` para que la respuesta se guarde en un archivo, y pasa todos los archivos juntos:
+
+```bash
+python3 scripts/mercado.py oferta --patron 'REGEX DEL PRODUCTO' [--excluir REGEX] ADS1 ADS2 ...
+```
+
+El script aplica las reglas de abajo: une los términos sin repetir anuncios, agrupa fanpages del mismo dominio (o del mismo teléfono de WhatsApp) en un operador, separa tienda / WhatsApp / otros, separa a los anunciantes en inglés, marca confirmados (7 días o más) y probando, y cuenta cuántos operadores **entraron en los últimos 7 días**. El `--patron` se aplica al texto del anuncio: escríbelo como en `suma`, a partir de cómo nombran el producto los anuncios. **Lee la lista de "Ruido"**: los anuncios que no nombran el producto quedan ahí aunque sean competencia real (en una prueba, 2 vendedores del perfume en barra no lo nombraban); si uno es el producto, amplía el patrón. Si usas la Ad Library de Meta (3b), suma a mano los operadores que el script no vio.
+
+Las reglas que aplica (y que aplicas tú si cuentas a mano):
 
 1. Une los términos; el mismo anuncio cuenta una vez.
 2. Agrupa por **operador**: fanpages distintas que mandan al mismo dominio son una sola competencia.
@@ -131,9 +145,30 @@ Regla: más de 8 operadores distintos en un embudo es demasiada competencia en e
 
 Cero anunciantes en la biblioteca con ventas reales no es "vía libre" automática: puede venderse por un canal que la biblioteca no ve (orgánico, un comprador por lotes) o pautarse con un nombre que no buscaste. Prueba más términos y cruza con los días con venta antes de concluir.
 
+**Enjambre.** Lo que más quema un producto no es cuántos anunciantes tiene hoy sino cuántos están entrando. Con 6 o más operadores nuevos en 7 días el producto se está llenando (con reserva); con 12 o más se está quemando en tiempo real (descartado aunque hoy tenga menos de 8 por embudo). Es una cautela de esta skill, no una regla de Juan: el perfume en barra Sweet Spot tenía 1.967 ventas y 3 proveedores (pasaba V y D) pero 16 operadores nuevos en una semana.
+
 `search_stores_by_image` no sirve para contar: devuelve decenas de tiendas con parecido visual vago, sin puntaje y sin limitar por país de la tienda. Úsala solo para descubrir cómo se llama el producto en las tiendas y sacar más términos de búsqueda.
 
-### 4. Creativos y señal de afuera
+### 4. Veredicto: DESPEJADO, CON RESERVA o DESCARTADO
+
+Ningún producto se entrega como "para testear" sin pasar por aquí. Guarda la salida de `suma --json` y de `oferta --json` en archivos y corre:
+
+```bash
+python3 scripts/mercado.py veredicto --suma SUMA.json --oferta-json OFERTA.json --pais CO \
+  [--stock N] [--costo PRECIO_PROVEEDOR] [--precio PRECIO_DE_VENTA] [--o-verificada]
+```
+
+(o pasa los archivos de `search_ads` con `--patron` en vez de `--oferta-json`). Reglas:
+
+| Veredicto | Cuándo |
+|---|---|
+| **DESCARTADO** | Mercado en saturación o quemado; escalado que no es "apenas pasado"; más proveedores que el máximo del país (salvo muchos proveedores con pocas ventas); más de 8 operadores confirmados **en los dos** embudos; enjambre fuerte (12+ operadores nuevos en 7 días) |
+| **CON RESERVA** | Apenas pasado del techo; muchos proveedores con pocas ventas; el embudo menos lleno pasa de 8 contando a los que prueban; enjambre (6+ nuevos en 7 días); sale de validación en menos de 7 días al ritmo actual; el mejor proveedor abierto tiene menos de 80 unidades; cero anunciantes con ventas reales; todavía no validado |
+| **DESPEJADO** | Nada de lo anterior. Dice por qué embudo entrar (el menos lleno) |
+
+`--o-verificada` solo si contaste en la Ad Library de Meta; sin él, el veredicto dice "O sin verificar" y así se entrega. `--costo` y `--precio` agregan el chequeo de ~3x y el CPA máximo. Si pasan menos de los pedidos, entrega los CON RESERVA aparte con el motivo; nunca los subas a DESPEJADO.
+
+### 5. Creativos y señal de afuera
 
 Para cada producto que pasó las tres letras, busca material para testear **fuera del país del usuario**: `search_ads` con el nombre, `countryCodes` = lista hispana sin el país propio (AR, BO, CL, CO, CR, DO, EC, SV, GT, MX, PA, PY, PE, ES, UY, VE; agrega US y BR si sirve contenido en otro idioma), `minActiveDays: 7`, `maxStaleDays: 7`, ordenado por `duration` o `winner`. Prueba sinónimos regionales: el mismo producto es "parlante" en Colombia, "bocina" en México y "altavoz" en España. Si el producto es una marca local que no existe afuera, busca por el problema que resuelve ("jarabe flemas", "caída del cabello") y trae anuncios de productos relacionados. Un anuncio que lleva más de 7 días gastando sin apagarse está validado. Reglas completas de creativos, ángulos, CPA y escalado en [references/creativos-y-escalado.md](references/creativos-y-escalado.md).
 
@@ -146,13 +181,14 @@ Entrega una tabla con los productos que pasaron y, debajo, los descartados con s
 ```
 ## Productos para testear — [país], [plataforma], [fecha]
 
-| Producto | Ventas listado | Ventas mercado | Proveedores | Operadores en Ad Library (tienda / WhatsApp) | Etapa | Precio y stock del proveedor abierto |
-|---|---|---|---|---|---|---|
+| Producto | Veredicto | Ventas listado | Ventas mercado | Proveedores | Operadores (tienda / WhatsApp) · nuevos 7d | Etapa | Precio y stock del proveedor abierto |
+|---|---|---|---|---|---|---|---|
 
 ### [Producto]
 - V: ...   D: ...
 - O (Ad Library de Meta, [país], [fecha], vía [conector/navegador]): términos buscados y anuncios activos de cada uno; operadores con su embudo y desde cuándo pautan; si el conteo es completo o un mínimo
 - Enlaces de búsqueda en la Ad Library para comprobarlo
+- Veredicto: [DESPEJADO / CON RESERVA] y sus motivos; ventana (días hasta salir de validación al ritmo actual)
 - Por dónde entrar: [embudo libre] con ángulo [ángulo que no se usa en el país]
 - Creativos de referencia: [enlaces appUrl de Dropkiller y de Ad Library]
 - Enlaces: [producto en Dropkiller] · [producto en la plataforma]
@@ -175,4 +211,4 @@ Muestra siempre los enlaces `appUrl` y `externalUrl` que devuelve el MCP: la per
 
 ## Tarea diaria
 
-Si piden "productos todos los días", la corrida es la ruta principal completa con 5 productos finales (Juan también la usa con 10 productos, 10 creativos y 10 tiendas), más un mini estudio por producto de dónde se vende mucho afuera y poco en el país. Propón programarla con la herramienta de tareas programadas que tenga el cliente.
+Si piden "productos todos los días", la corrida es la ruta principal completa con 5 productos finales (Juan también la usa con 10 productos, 10 creativos y 10 tiendas), más un mini estudio por producto de dónde se vende mucho afuera y poco en el país. Entrega solo DESPEJADOS como productos del día y usa la memoria entre corridas para no repetir. Propón programarla con la herramienta de tareas programadas que tenga el cliente.

@@ -7,6 +7,11 @@ Uso:
   python3 mercado.py tabla  [--sin-ordenar] ARCHIVO [ARCHIVO...]
   python3 mercado.py suma   --patron REGEX [--excluir REGEX] [--semilla EXTERNAL_ID]
                             [--max-proveedores N] [--json] ARCHIVO [ARCHIVO...]
+  python3 mercado.py oferta --patron REGEX [--excluir REGEX] [--json] ARCHIVO_ADS [...]
+                            (paso O: operadores por embudo a partir de search_ads)
+  python3 mercado.py veredicto --suma SUMA.json --oferta OFERTA.json [--pais CO]
+                            [--stock N] [--costo N] [--precio N] [--o-verificada]
+                            (DESPEJADO / CON RESERVA / DESCARTADO con sus motivos)
 
 Cada ARCHIVO es la respuesta JSON cruda de search_products, semantic_search_products,
 find_winning_products o find_tiktok_product_in_catalog (el archivo donde el cliente
@@ -20,6 +25,10 @@ de descarte (ajuste sospechoso, ventas en pocos dias, foto repetida, precio $1, 
 `suma` une los archivos, quita espejos entre plataformas (mismo externalId y proveedor), se queda
 con los listados cuyo nombre coincide con --patron (o que comparten foto con la
 semilla) y suma las ventas totales del mercado.
+`oferta` lee respuestas de search_ads, quita el ruido con --patron, agrupa fanpages del mismo
+dominio en un operador, separa tienda / WhatsApp / otros, separa los anunciantes en ingles y
+mide cuantos operadores entraron en los ultimos 7 dias (enjambre).
+`veredicto` une la suma de mercado (V y D) y la oferta (O) y aplica las reglas del metodo.
 """
 import argparse
 import datetime
@@ -27,6 +36,7 @@ import json
 import re
 import sys
 import unicodedata
+from urllib.parse import parse_qs, urlparse
 
 # Etapas por pais: (limite superior exclusivo, etapa) segun ventas totales sumadas del mercado.
 # Colombia: video del 2026-10-13. Ecuador y Guatemala: 2026-08-08 (Guatemala aproximado).
@@ -194,8 +204,22 @@ def banderas(f, fotos_repetidas, max_prov=6):
     return " ".join(b)
 
 
+def rango_validacion(pais):
+    etapas = ETAPAS_PAIS.get((pais or "").upper(), ETAPAS)
+    piso = next(lim for lim, nombre in etapas if nombre == "nuevo")
+    techo = next(lim for lim, nombre in etapas if nombre == "validacion") - 1
+    return piso, techo
+
+
 def cmd_triage(args):
     filas, _ = cargar(args.archivos)
+    # El servidor ha ignorado maxTotalSold (2026-12-01): se filtra aqui el rango de validacion del pais.
+    piso, techo = rango_validacion(args.pais)
+    piso = args.min_total if args.min_total is not None else piso
+    techo = args.max_total if args.max_total is not None else techo
+    fuera_rango = [f for f in filas if not piso <= (f.get("totalSoldUnits") or 0) <= techo]
+    if not args.todo:
+        filas = [f for f in filas if f not in fuera_rango]
     nombres_por_foto = {}
     for f in filas:
         nombres_por_foto.setdefault(foto(f), set()).add(norm(f.get("name"))[:12])
@@ -215,6 +239,9 @@ def cmd_triage(args):
             str(f.get("externalId", ""))[:9], (f.get("name") or "")[:34], proveedor(f)[:18],
             banderas(f, repetidas, max_prov)))
     print(f"\n{len(filas)} listados. 'dias' = dias con venta en los ultimos 30. 'prov' subestima (* = calculo viejo).")
+    if fuera_rango and not args.todo:
+        print(f"Se quitaron {len(fuera_rango)} listados con ventas totales fuera de {piso}-{techo} "
+              "(el servidor puede ignorar maxTotalSold). Usa --todo para verlos.")
     print("Banderas: AJUSTE y NO-PRODUCTO? se descartan; LOTES = ventas en muy pocos dias (posible compra por lotes);")
     print("RECIEN = pocos dias con venta porque el listado es nuevo; FOTO-GENERICA? = misma foto en listados de nombre distinto;")
     print("SUGERIDO$1 / PRECIO$1 = suele ser un listado privado o de plantilla: mira su foto antes de evaluarlo.")
@@ -364,12 +391,290 @@ def cmd_suma(args):
         print(f"\n({len(avisos)} aviso(s) arriba)")
 
 
+# ---------------------------------------------------------------------------------------------
+# Paso O: operadores por embudo a partir de respuestas de search_ads.
+
+MAX_OPERADORES_EMBUDO = 8  # Juan (2026-11): mas de 8 operadores distintos en un embudo es demasiada competencia
+DIAS_CONFIRMADO = 7  # un anuncio que lleva 7 dias o mas gastando es competencia confirmada
+ENJAMBRE_NUEVOS_7D = 6  # cautela de esta skill: tantos operadores nuevos en 7 dias = el producto se esta llenando
+
+WHATSAPP_RE = re.compile(r"wa\.me|wa\.link|whatsapp\.com|api\.whatsapp")
+PERFILES_RE = re.compile(r"(^|\.)(instagram\.com|facebook\.com|fb\.me|m\.me|messenger\.com|tiktok\.com)$")
+HOSTS_COMPARTIDOS = ("myshopify.com", "vercel.app", "netlify.app", "wixsite.com", "mitiendanube.com",
+                     "godaddysites.com", "blogspot.com", "carrd.co", "linktr.ee")
+EN_RE = re.compile(r"\b(the|and|your|you|with|this|for|no more|hair|skin|now|get|free shipping|order)\b")
+ES_RE = re.compile(r"\b(el|la|los|las|de|que|con|tu|para|y|en|sin|por|envio|gratis|paga|pago)\b")
+
+
+def filas_ads(ruta):
+    if ruta == "-":
+        doc = json.load(sys.stdin)
+    else:
+        with open(ruta, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    data = doc.get("data", doc) if isinstance(doc, dict) else doc
+    return [a for a in data if isinstance(a, dict) and ("advertiserName" in a or "publisherId" in a)]
+
+
+def texto_ad(a):
+    partes = []
+    for k, v in a.items():
+        if isinstance(v, str) and (k in ("title", "copyPreview", "body", "description", "caption", "linkTitle",
+                                         "linkDescription", "advertiserName") or "copy" in k.lower()
+                                   or "body" in k.lower()):
+            partes.append(v)
+        elif isinstance(v, list) and ("bod" in k.lower() or "cop" in k.lower() or "title" in k.lower()):
+            partes.extend(x for x in v if isinstance(x, str))
+    return norm(" ".join(partes))
+
+
+def dominio(host):
+    host = (host or "").lower().split(":")[0]
+    host = host[4:] if host.startswith("www.") else host
+    if not host or any(host.endswith(h) for h in HOSTS_COMPARTIDOS):
+        return host
+    partes = host.split(".")
+    if len(partes) >= 3 and partes[-2] in ("com", "net", "org", "gov", "edu", "co") and len(partes[-1]) == 2:
+        return ".".join(partes[-3:])
+    return ".".join(partes[-2:])
+
+
+def embudo_y_operador(a):
+    url = a.get("landingUrl") or ""
+    cta = norm(a.get("cta"))
+    try:
+        u = urlparse(url)
+    except ValueError:
+        u = urlparse("")
+    host = (u.hostname or "").lower()
+    nombre = norm(a.get("advertiserName")) or "?"
+    if WHATSAPP_RE.search(host) or "whatsapp" in cta:
+        tel = (parse_qs(u.query).get("phone") or [""])[0]
+        return "whatsapp", ("tel:" + tel[-10:]) if tel else ("fanpage:" + nombre)
+    if "mensaje" in cta or "message" in cta or (host and PERFILES_RE.search(host) and ("m.me" in host or "messenger" in host)):
+        return "whatsapp", "fanpage:" + nombre  # "enviar mensaje" cuenta como embudo de chat
+    if host and PERFILES_RE.search(host):
+        return "otros", "fanpage:" + nombre
+    if host:
+        return "tienda", dominio(host)
+    return "otros", "fanpage:" + nombre
+
+
+def idioma(texto):
+    en, es = len(EN_RE.findall(texto)), len(ES_RE.findall(texto))
+    return "ingles" if en >= 2 and en > es else "espanol"
+
+
+def fecha(valor):
+    try:
+        return datetime.date.fromisoformat((valor or "")[:10])
+    except ValueError:
+        return None
+
+
+def calcular_oferta(rutas, patron=None, excluir=None, hoy=None):
+    hoy = hoy or datetime.date.today()
+    patron = re.compile(patron) if patron else None
+    excluir = re.compile(excluir) if excluir else None
+    vistos, ruido, operadores = set(), [], {}
+    for ruta in rutas:
+        for a in filas_ads(ruta):
+            clave = a.get("externalId") or a.get("id")
+            if clave in vistos:
+                continue
+            vistos.add(clave)
+            texto = texto_ad(a)
+            if (patron and not patron.search(texto)) or (excluir and excluir.search(texto)):
+                ruido.append(a)
+                continue
+            emb, op = embudo_y_operador(a)
+            lengua = idioma(texto)
+            grupo = "internacional" if lengua == "ingles" else emb
+            o = operadores.setdefault((grupo, op), {
+                "embudo": grupo, "operador": op, "fanpages": set(), "anuncios": 0, "max_dias": 0,
+                "inicio": None, "ultimo_visto_hace": None, "ejemplo": ""})
+            o["fanpages"].add(a.get("advertiserName") or "?")
+            o["anuncios"] += 1
+            o["max_dias"] = max(o["max_dias"], a.get("activeDays") or 0)
+            ini = fecha(a.get("startDate"))
+            if ini and (o["inicio"] is None or ini < o["inicio"]):
+                o["inicio"] = ini
+            st = a.get("staleDays")
+            if st is not None:
+                o["ultimo_visto_hace"] = st if o["ultimo_visto_hace"] is None else min(o["ultimo_visto_hace"], st)
+            if not o["ejemplo"]:
+                o["ejemplo"] = (a.get("copyPreview") or a.get("title") or "")[:80].replace("\n", " ")
+    embudos = {}
+    for o in operadores.values():
+        o["confirmado"] = o["max_dias"] >= DIAS_CONFIRMADO
+        o["nuevo_7d"] = bool(o["inicio"] and (hoy - o["inicio"]).days <= 7)
+        e = embudos.setdefault(o["embudo"], {"operadores": 0, "confirmados": 0, "probando": 0, "nuevos_7d": 0})
+        e["operadores"] += 1
+        e["confirmados" if o["confirmado"] else "probando"] += 1
+        e["nuevos_7d"] += o["nuevo_7d"]
+    for nombre in ("tienda", "whatsapp"):
+        embudos.setdefault(nombre, {"operadores": 0, "confirmados": 0, "probando": 0, "nuevos_7d": 0})
+    lista = sorted(operadores.values(), key=lambda o: (o["embudo"], -o["max_dias"], -o["anuncios"]))
+    return {
+        "fecha": hoy.isoformat(),
+        "anuncios_validos": sum(o["anuncios"] for o in lista),
+        "anuncios_ruido": len(ruido),
+        "embudos": embudos,
+        "nuevos_7d_total": sum(e["nuevos_7d"] for k, e in embudos.items() if k != "internacional"),
+        "operadores": [dict(o, fanpages=sorted(o["fanpages"]), inicio=o["inicio"].isoformat() if o["inicio"] else None)
+                       for o in lista],
+        "ruido_ejemplos": [f"{a.get('advertiserName')}: {(a.get('copyPreview') or a.get('title') or '')[:60]}"
+                           for a in ruido[:6]],
+    }
+
+
+def cmd_oferta(args):
+    hoy = fecha(args.hoy) if args.hoy else None
+    r = calcular_oferta(args.archivos, args.patron, args.excluir, hoy)
+    if args.json:
+        json.dump(r, sys.stdout, ensure_ascii=False, indent=1)
+        print()
+        return
+    print(f"== OFERTA ({r['fecha']}) == anuncios del producto: {r['anuncios_validos']} | ruido descartado: {r['anuncios_ruido']}")
+    for nombre in ("tienda", "whatsapp", "otros", "internacional"):
+        e = r["embudos"].get(nombre)
+        if not e:
+            continue
+        alerta = "  <-- MAS DE 8" if nombre in ("tienda", "whatsapp") and e["operadores"] > MAX_OPERADORES_EMBUDO else ""
+        print(f"{nombre:>13}: {e['operadores']:>2} operadores ({e['confirmados']} confirmados >=7d, "
+              f"{e['probando']} probando) | entraron en 7 dias: {e['nuevos_7d']}{alerta}")
+    print(f"\n{'embudo':<13} {'dias':>4} {'ads':>3} {'inicio':<10} operador / fanpages")
+    for o in r["operadores"]:
+        print(f"{o['embudo']:<13} {o['max_dias']:>4} {o['anuncios']:>3} {o['inicio'] or '-':<10} "
+              f"{o['operador'][:34]} / {', '.join(o['fanpages'])[:50]}")
+    if r["ruido_ejemplos"]:
+        print("\nRuido (no coincide con --patron; revisa que ninguno sea el producto):")
+        for x in r["ruido_ejemplos"]:
+            print("  -", x)
+    print("\nOJO: la biblioteca de Dropkiller es una muestra. Esto es un MINIMO; verifica en la Ad Library de Meta.")
+
+
+# ---------------------------------------------------------------------------------------------
+# Veredicto: V + D + O con las reglas del metodo.
+
+def calcular_veredicto(suma, oferta, pais="CO", stock=None, costo=None, precio=None, o_verificada=False):
+    pais = (pais or suma.get("pais_rangos") or "CO").upper()
+    piso, techo = rango_validacion(pais)
+    descartes, reservas, avisos, ventajas = [], [], [], []
+    mercado = suma.get("ventas_mismo_producto") or 0
+    etapa = suma.get("etapa")
+    prov, max_prov = suma.get("proveedores") or 0, suma.get("max_proveedores_usado") or MAX_PROV_PAIS.get(pais, 6)
+
+    # V
+    if etapa in ("saturacion", "quemado"):
+        descartes.append(f"V: {mercado} ventas en el mercado = {etapa}")
+    elif etapa == "escalado":
+        (reservas if suma.get("apenas_pasado_de_validacion") else descartes).append(
+            f"V: {mercado} ventas = escalado" + (" (apenas pasado del techo)" if suma.get("apenas_pasado_de_validacion") else ""))
+    elif etapa == "nuevo":
+        reservas.append(f"V: {mercado} ventas = todavia no validado (piso {piso})")
+    if suma.get("foto_generica"):
+        avisos.append("la foto del candidato es generica: confirma la suma con la foto real")
+    sin_sosp = suma.get("ventas_sin_sospechosos")
+    if sin_sosp is not None and sin_sosp != mercado and etapa_de(sin_sosp, ETAPAS_PAIS.get(pais, ETAPAS)) != etapa:
+        avisos.append(f"sin los ajustes de stock sospechosos serian {sin_sosp} ventas: la etapa es dudosa")
+
+    # D
+    if prov > max_prov:
+        if suma.get("muchos_proveedores_pocas_ventas"):
+            reservas.append(f"D: {prov} proveedores (max {max_prov}) pero con pocas ventas: nadie lo supo vender")
+        else:
+            descartes.append(f"D: {prov} proveedores (max {max_prov})")
+
+    # O
+    emb = oferta.get("embudos", {})
+    t, w = emb.get("tienda", {}), emb.get("whatsapp", {})
+    cerrados = [n for n, e in (("tienda", t), ("whatsapp", w)) if e.get("confirmados", 0) > MAX_OPERADORES_EMBUDO]
+    if len(cerrados) == 2:
+        descartes.append(f"O: tienda {t.get('confirmados')} y WhatsApp {w.get('confirmados')} operadores confirmados (max 8)")
+    abiertos = [n for n in ("tienda", "whatsapp") if n not in cerrados]
+    mejor = min(abiertos, key=lambda n: (emb.get(n, {}).get("operadores", 0), n)) if abiertos else None
+    if mejor and emb[mejor].get("operadores", 0) > MAX_OPERADORES_EMBUDO:
+        reservas.append(f"O: el embudo menos lleno ({mejor}) ya tiene {emb[mejor]['operadores']} operadores "
+                        "contando a los que estan probando")
+    nuevos = oferta.get("nuevos_7d_total", 0)
+    if nuevos >= 2 * ENJAMBRE_NUEVOS_7D:
+        descartes.append(f"O: enjambre fuerte, {nuevos} operadores entraron en los ultimos 7 dias "
+                         "(se esta quemando en tiempo real)")
+    elif nuevos >= ENJAMBRE_NUEVOS_7D:
+        reservas.append(f"O: enjambre, {nuevos} operadores entraron en los ultimos 7 dias (se va a llenar)")
+    total_ops = t.get("operadores", 0) + w.get("operadores", 0) + emb.get("otros", {}).get("operadores", 0)
+    if total_ops == 0 and mercado >= piso:
+        reservas.append("O: cero anunciantes encontrados con ventas reales: prueba mas terminos o se vende por otro canal")
+    intl = emb.get("internacional", {}).get("operadores", 0)
+    if intl:
+        avisos.append(f"{intl} anunciante(s) internacional(es) en otro idioma pautan en el pais (contados aparte)")
+    if not o_verificada:
+        avisos.append("O medida en la biblioteca de Dropkiller (muestra): verificala en la Ad Library de Meta antes de pautar")
+
+    # Testeable esta semana
+    if stock is None:
+        vivos = [c for c in suma.get("coinciden", []) if c.get("estado") == "ACTIVE" and (c.get("stock") or 0) > 0]
+        stock = max((c.get("stock") or 0 for c in vivos), default=None)
+    if stock is not None and stock < 80:
+        reservas.append(f"stock: el mejor proveedor abierto tiene {stock} unidades (minimo ~80-100 para pautar)")
+
+    # Ventana y margen
+    v7 = suma.get("ventas_7d") or 0
+    if v7 and mercado <= techo:
+        dias = (techo - mercado) / (v7 / 7)
+        texto = f"ventana: al ritmo actual ({v7:.0f}/semana) cruza las {techo} ventas en ~{dias:.0f} dias"
+        (reservas if dias < 7 else avisos).append(
+            texto + (": sale de validacion esta semana, entra ya o no entres" if dias < 7 else ""))
+    if costo and precio:
+        if precio < 3 * costo:
+            avisos.append(f"margen: precio {precio:.0f} es {precio / costo:.1f}x el costo (referencia ~3x)")
+        avisos.append(f"CPA maximo ~{0.2 * precio:.0f} (20% del precio); escalar por debajo de {0.1 * precio:.0f}")
+    if mejor and emb[mejor].get("operadores", 0) <= 3:
+        ventajas.append(f"embudo {mejor} casi libre ({emb[mejor].get('operadores', 0)} operadores)")
+    if nuevos <= 2 and total_ops:
+        ventajas.append("la competencia no esta acelerando")
+
+    veredicto = "DESCARTADO" if descartes else ("CON RESERVA" if reservas else "DESPEJADO")
+    return {"veredicto": veredicto, "embudo_recomendado": mejor if veredicto != "DESCARTADO" else None,
+            "fuente_O": "Ad Library de Meta" if o_verificada else "Dropkiller (sin verificar)",
+            "ventas_mercado": mercado, "etapa": etapa, "proveedores": prov,
+            "tienda": t, "whatsapp": w, "nuevos_7d": nuevos, "stock_proveedor_abierto": stock,
+            "descartes": descartes, "reservas": reservas, "avisos": avisos, "ventajas": ventajas}
+
+
+def cmd_veredicto(args):
+    with open(args.suma, encoding="utf-8") as fh:
+        suma = json.load(fh)
+    if args.oferta_json:
+        with open(args.oferta_json, encoding="utf-8") as fh:
+            oferta = json.load(fh)
+    else:
+        oferta = calcular_oferta(args.ads, args.patron, args.excluir, fecha(args.hoy) if args.hoy else None)
+    r = calcular_veredicto(suma, oferta, args.pais, args.stock, args.costo, args.precio, args.o_verificada)
+    if args.json:
+        json.dump(r, sys.stdout, ensure_ascii=False, indent=1)
+        print()
+        return
+    print(f"== {r['veredicto']} ==" + (f"  entrar por: {r['embudo_recomendado']}" if r["embudo_recomendado"] else ""))
+    print(f"V {r['ventas_mercado']} ({r['etapa']}) | D {r['proveedores']} proveedores | O tienda "
+          f"{r['tienda'].get('operadores', 0)} / WhatsApp {r['whatsapp'].get('operadores', 0)} "
+          f"(nuevos en 7 dias: {r['nuevos_7d']}) | fuente O: {r['fuente_O']}")
+    for titulo, clave in (("Descarta", "descartes"), ("Reserva", "reservas"), ("Ventaja", "ventajas"), ("Ojo", "avisos")):
+        for x in r[clave]:
+            print(f"  {titulo}: {x}")
+
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     g = sub.add_parser("triage", help="primer filtro de candidatos con banderas de descarte")
-    g.add_argument("--pais", help="codigo ISO: ajusta el maximo de proveedores de la bandera PROV")
+    g.add_argument("--pais", help="codigo ISO: ajusta el rango de ventas y el maximo de proveedores de la bandera PROV")
+    g.add_argument("--min-total", type=int, default=None, help="piso de ventas totales (defecto: el del pais, CO 100)")
+    g.add_argument("--max-total", type=int, default=None, help="techo de ventas totales (defecto: el del pais, CO 2000)")
+    g.add_argument("--todo", action="store_true", help="no quitar los listados fuera del rango de ventas")
     g.add_argument("archivos", nargs="+")
     g.set_defaults(fn=cmd_triage)
 
@@ -394,7 +699,32 @@ def main():
     s.add_argument("archivos", nargs="+")
     s.set_defaults(fn=cmd_suma)
 
+    o = sub.add_parser("oferta", help="paso O: operadores por embudo a partir de respuestas de search_ads")
+    o.add_argument("--patron", help="regex sobre el texto del anuncio (minusculas, sin tildes): deja solo el producto")
+    o.add_argument("--excluir", help="regex de anuncios que NO son el producto")
+    o.add_argument("--hoy", help="fecha de referencia YYYY-MM-DD (defecto: hoy)")
+    o.add_argument("--json", action="store_true")
+    o.add_argument("archivos", nargs="+", help="respuestas JSON de search_ads (varios terminos se unen sin repetir)")
+    o.set_defaults(fn=cmd_oferta)
+
+    v = sub.add_parser("veredicto", help="DESPEJADO / CON RESERVA / DESCARTADO a partir de V, D y O")
+    v.add_argument("--suma", required=True, help="salida de 'suma --json' guardada en un archivo")
+    v.add_argument("--oferta-json", help="salida de 'oferta --json' guardada en un archivo")
+    v.add_argument("--patron", help="si se pasan archivos de search_ads en vez de --oferta-json")
+    v.add_argument("--excluir")
+    v.add_argument("--hoy")
+    v.add_argument("--pais", default="CO")
+    v.add_argument("--stock", type=int, help="stock del proveedor abierto (defecto: el mayor entre los listados activos)")
+    v.add_argument("--costo", type=float, help="precio del proveedor")
+    v.add_argument("--precio", type=float, help="precio de venta al publico que piensas usar")
+    v.add_argument("--o-verificada", action="store_true", help="la O se confirmo en la Ad Library de Meta")
+    v.add_argument("--json", action="store_true")
+    v.add_argument("ads", nargs="*", help="respuestas de search_ads (alternativa a --oferta-json)")
+    v.set_defaults(fn=cmd_veredicto)
+
     args = p.parse_args()
+    if args.cmd == "veredicto" and not (args.oferta_json or args.ads):
+        p.error("veredicto necesita --oferta-json o archivos de search_ads")
     if args.cmd == "suma" and not (args.patron or args.semilla):
         p.error("suma necesita --patron o --semilla")
     args.fn(args)
